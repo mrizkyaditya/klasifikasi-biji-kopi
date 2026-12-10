@@ -1,0 +1,30 @@
+{
+  "model": "MobileNetV3Small",
+  "weights": "imagenet",
+  "img_size": [
+    224,
+    224
+  ],
+  "crop_objek": true,
+  "crop_margin": 0.25,
+  "batch_size": 32,
+  "seed": 42,
+  "rasio_latih_validasi_uji": [
+    0.7,
+    0.2,
+    0.1
+  ],
+  "epochs_tahap1": 30,
+  "lr_tahap1": 0.001,
+  "fine_tune": true,
+  "epochs_tahap2": 40,
+  "lr_tahap2": 1e-05,
+  "lapisan_dibuka": 30,
+  "dropout": 0.3,
+  "jumlah_citra": {
+    "latih": 885,
+    "validasi": 253,
+    "uji": 127
+  },
+  "akurasi_uji": 0.937007874015748
+}
