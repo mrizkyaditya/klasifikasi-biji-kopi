@@ -572,21 +572,6 @@ def main() -> None:
     )
     _terapkan_gaya_antarmuka()
 
-    st.markdown(
-        """
-        <div class="kopi-header">
-            <h1>Klasifikasi Kualitas Biji Kopi</h1>
-            <p class="kopi-subjudul">
-                Uji klasifikasi mutu biji kopi ke dalam kategori Good Beans atau Defect Beans dari satu foto biji.
-            </p>
-        </div>
-        <div class="kopi-petunjuk">
-            <strong>Petunjuk foto:</strong> satu biji, latar polos terang, cahaya merata.
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
     try:
         with st.spinner("Memuat model dan konfigurasi..."):
             model, konfig = muat_model_dan_konfigurasi()
@@ -608,11 +593,7 @@ def main() -> None:
             "Arahkan kamera ke satu biji, lalu ambil foto",
             help="Foto diproses langsung di memori dan tidak disimpan ke disk.",
         )
-        st.caption(
-            "Foto dari kamera browser beresolusi lebih rendah daripada foto data latih. "
-            "Bila hasilnya kurang yakin, potret dengan aplikasi kamera ponsel, lalu pilih "
-            "'Unggah file' (di ponsel tersedia opsi 'Ambil foto')."
-        )
+  
     else:
         berkas = st.file_uploader(
             "Unggah foto biji kopi (JPG, JPEG, PNG, WEBP, atau HEIC)",
