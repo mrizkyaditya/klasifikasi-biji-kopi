@@ -1,13 +1,12 @@
 from __future__ import annotations
 
+import hashlib
 import html
 import io
 import json
 from pathlib import Path
 
-import altair as alt
 import numpy as np
-import pandas as pd
 import streamlit as st
 import tensorflow as tf
 from PIL import Image, ImageOps, UnidentifiedImageError
@@ -276,195 +275,528 @@ def prediksi_gambar(
     }
 
 
+def _kunci_kelas(nama_mentah: str) -> str:
+    nama = nama_mentah.lower()
+    if "normal" in nama:
+        return "normal"
+    if "berlubang" in nama:
+        return "berlubang"
+    if "retak" in nama:
+        return "retak"
+    return "lainnya"
+
+
+def _label_ringkas_kelas(nama_mentah: str) -> str:
+    peta = {
+        "normal": "Normal",
+        "berlubang": "Berlubang",
+        "retak": "Retak",
+    }
+    kunci = _kunci_kelas(nama_mentah)
+    return peta.get(kunci, _format_nama_kelas(nama_mentah))
+
+
+def _inisialisasi_statistik_sesi() -> None:
+    if "statistik_sesi" not in st.session_state:
+        st.session_state["statistik_sesi"] = {
+            "total": 0,
+            "normal": 0,
+            "berlubang": 0,
+            "retak": 0,
+        }
+    if "id_berkas_terakhir" not in st.session_state:
+        st.session_state["id_berkas_terakhir"] = None
+
+
+def _catat_hasil_sesi(id_berkas: str, hasil: dict) -> None:
+    if st.session_state.get("id_berkas_terakhir") == id_berkas:
+        return
+    statistik = st.session_state["statistik_sesi"]
+    statistik["total"] += 1
+    kelas_teratas = max(hasil["daftar_kelas"], key=lambda x: x["probabilitas"])
+    kunci = _kunci_kelas(kelas_teratas["nama_mentah"])
+    if kunci in statistik:
+        statistik[kunci] += 1
+    st.session_state["id_berkas_terakhir"] = id_berkas
+
+
 def _terapkan_gaya_antarmuka() -> None:
-    """CSS ringkas untuk tampilan inspeksi kopi yang hangat, responsif, dan kontras tinggi."""
+    """CSS modern untuk tampilan inspeksi biji kopi yang bersih, responsif, dan kontras tinggi."""
     st.markdown(
         """
         <style>
+        @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap');
+
         :root {
-            --kopi-bg: #FAF7F2;
-            --kopi-surface: #F3EDE2;
-            --kopi-border: #DED3C3;
-            --kopi-ink: #1F1813;
-            --kopi-muted: #5A4A3F;
-            --kopi-accent: #7C4A21;
-            --good-fg: #1B5E20;
-            --good-bg: #E8F5E9;
-            --good-border: #2E7D32;
-            --defect-fg: #9B1C1C;
-            --defect-bg: #FDECEC;
-            --defect-border: #C62828;
+            --ui-font: 'Plus Jakarta Sans', 'Segoe UI', system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+            --ui-bg: #F6F7FB;
+            --ui-card: #FFFFFF;
+            --ui-border: #E2E6F0;
+            --ui-control-border: #8891A5;
+            --ui-ink: #14161E;
+            --ui-muted: #525866;
+            --ui-accent: #3F3585;
+            --ui-hero-bg: #E9E6FD;
+            --ui-hero-ink: #231B59;
+            --norm-bg: #D8F5DF;
+            --norm-fg: #114724;
+            --norm-bar: #15803D;
+            --hole-bg: #D9EEFF;
+            --hole-fg: #0F3B5E;
+            --hole-bar: #1D4ED8;
+            --crack-bg: #FFE5C4;
+            --crack-fg: #592D05;
+            --crack-bar: #B45309;
+        }
+
+        html, body, .stApp, [class*="css"] {
+            font-family: var(--ui-font);
         }
 
         .stApp {
-            background-color: var(--kopi-bg);
-            color: var(--kopi-ink);
+            background-color: var(--ui-bg);
+            color: var(--ui-ink);
         }
 
         .block-container {
-            max-width: 920px;
-            padding-top: clamp(1.25rem, 3vw, 2.25rem);
-            padding-bottom: 2.5rem;
-            padding-left: clamp(1rem, 3vw, 1.5rem);
-            padding-right: clamp(1rem, 3vw, 1.5rem);
+            max-inline-size: 760px;
+            padding-block-start: clamp(1rem, 2.5vw, 2rem);
+            padding-block-end: 2.5rem;
+            padding-inline: clamp(0.9rem, 3vw, 1.5rem);
         }
 
-        h1, h2, h3, p, li, label, .stMarkdown {
-            color: var(--kopi-ink);
+        .stMarkdown, label {
+            color: var(--ui-ink);
+            font-family: var(--ui-font);
+            overflow-wrap: break-word;
         }
 
-        .kopi-header {
-            border-bottom: 2px solid var(--kopi-border);
-            padding-bottom: 0.9rem;
-            margin-bottom: 1.15rem;
+        .app-header {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: baseline;
+            justify-content: space-between;
+            gap: 0.4rem 1rem;
+            margin-block-end: 1rem;
         }
 
-        .kopi-header h1 {
-            margin: 0 0 0.35rem 0;
-            font-size: clamp(1.6rem, 3.2vw, 2.15rem);
-            line-height: 1.2;
-            letter-spacing: -0.015em;
-            color: var(--kopi-ink);
-        }
-
-        .kopi-subjudul {
+        .app-header h1 {
             margin: 0;
-            font-size: 0.98rem;
-            color: var(--kopi-muted);
+            font-size: clamp(1.4rem, 1.1rem + 1.2vw, 1.9rem);
+            font-weight: 700;
+            line-height: 1.2;
+            letter-spacing: -0.02em;
+            color: var(--ui-ink);
+            text-wrap: balance;
+        }
+
+        .app-subtitle {
+            margin: 0.25rem 0 0 0;
+            font-size: 0.92rem;
+            font-weight: 500;
             line-height: 1.45;
+            color: var(--ui-muted);
+            text-wrap: pretty;
         }
 
-        .kopi-petunjuk {
-            background-color: var(--kopi-surface);
-            border: 1px solid var(--kopi-border);
-            border-left: 4px solid var(--kopi-accent);
-            border-radius: 6px;
-            padding: 0.85rem 1rem;
-            margin-bottom: 1.25rem;
-            color: var(--kopi-ink);
-            font-size: 0.95rem;
-            line-height: 1.5;
+        .sesi-panel {
+            container: sesi / inline-size;
+            margin-block-end: 1.15rem;
         }
 
-        .kopi-petunjuk strong {
-            color: var(--kopi-ink);
-        }
-
-        .hasil-kartu {
-            border-radius: 8px;
-            padding: 1.15rem 1.25rem;
-            margin: 1rem 0 1.25rem 0;
-            border: 1.5px solid;
+        .sesi-total-card {
+            background-color: var(--ui-hero-bg);
+            color: var(--ui-hero-ink);
+            border-radius: 18px;
+            padding: 1rem 1.15rem;
+            margin-block-end: 0.7rem;
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 0.5rem 1rem;
             font-variant-numeric: tabular-nums;
         }
 
-        .hasil-good {
-            background-color: var(--good-bg);
-            border-color: var(--good-border);
-            color: var(--good-fg);
-        }
-
-        .hasil-defect {
-            background-color: var(--defect-bg);
-            border-color: var(--defect-border);
-            color: var(--defect-fg);
-        }
-
-        .hasil-label-status {
-            display: inline-block;
-            font-size: 0.8rem;
-            font-weight: 700;
-            letter-spacing: 0.04em;
-            padding: 0.2rem 0.55rem;
-            border-radius: 4px;
-            border: 1px solid currentColor;
-            margin-bottom: 0.5rem;
-        }
-
-        .hasil-judul {
-            font-size: clamp(1.5rem, 3.4vw, 2.1rem);
-            font-weight: 700;
-            line-height: 1.2;
-            margin: 0 0 0.35rem 0;
-        }
-
-        .hasil-rincian {
-            font-size: 1rem;
-            font-weight: 500;
+        .sesi-total-label {
+            font-size: 0.85rem;
+            font-weight: 600;
+            line-height: 1.35;
+            color: var(--ui-hero-ink);
             margin: 0;
-            line-height: 1.45;
         }
 
-        .kosong-box {
-            background-color: var(--kopi-surface);
-            border: 1px dashed var(--kopi-accent);
-            border-radius: 8px;
-            padding: 1.25rem;
-            margin-top: 0.75rem;
-            color: var(--kopi-ink);
+        .sesi-total-catatan {
+            font-size: 0.8rem;
+            font-weight: 500;
+            line-height: 1.35;
+            color: var(--ui-hero-ink);
+            margin: 0.15rem 0 0 0;
+            opacity: 0.9;
         }
 
-        .kosong-box p {
-            margin: 0.25rem 0;
-            color: var(--kopi-muted);
+        .sesi-total-angka {
+            font-size: clamp(1.5rem, 1.2rem + 1.1vw, 2rem);
+            font-weight: 700;
+            line-height: 1.1;
+            letter-spacing: -0.02em;
+            color: var(--ui-hero-ink);
+            margin: 0;
         }
 
-        [data-testid="stFileUploader"] button,
+        .sesi-grid {
+            display: grid;
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+            gap: 0.65rem;
+        }
+
+        .sesi-pill {
+            border-radius: 16px;
+            padding: 0.85rem 0.9rem;
+            min-inline-size: 0;
+            font-variant-numeric: tabular-nums;
+        }
+
+        .sesi-pill-normal {
+            background-color: var(--norm-bg);
+            color: var(--norm-fg);
+        }
+
+        .sesi-pill-berlubang {
+            background-color: var(--hole-bg);
+            color: var(--hole-fg);
+        }
+
+        .sesi-pill-retak {
+            background-color: var(--crack-bg);
+            color: var(--crack-fg);
+        }
+
+        .sesi-pill-label {
+            display: block;
+            font-size: 0.8125rem;
+            font-weight: 600;
+            line-height: 1.3;
+            margin-block-end: 0.35rem;
+        }
+
+        .sesi-pill-angka {
+            display: block;
+            font-size: clamp(1.3rem, 1.05rem + 0.9vw, 1.65rem);
+            font-weight: 700;
+            line-height: 1.15;
+            letter-spacing: -0.02em;
+        }
+
+        @container sesi (inline-size < 310px) {
+            .sesi-grid {
+                grid-template-columns: 1fr;
+            }
+        }
+
+        [data-testid="stFileUploader"] {
+            background-color: var(--ui-card);
+            border: 1px solid var(--ui-border);
+            border-radius: 18px;
+            padding: 0.95rem 1rem;
+        }
+
+        [data-testid="stFileUploader"] label p {
+            font-size: 0.95rem;
+            font-weight: 600;
+            color: var(--ui-ink);
+        }
+
+        [data-testid="stFileUploaderDropzone"] {
+            background-color: var(--ui-bg);
+            border: 1.5px dashed var(--ui-control-border);
+            border-radius: 14px;
+            padding: 0.9rem;
+        }
+
+        [data-testid="stFileUploaderDropzoneInstructions"] {
+            color: var(--ui-ink);
+        }
+
+        [data-testid="stFileUploaderDropzoneInstructions"] small {
+            color: var(--ui-muted);
+        }
+
+        [data-testid="stFileUploaderDropzone"] button,
         [data-testid="stBaseButton-secondary"] {
-            min-height: 44px;
+            min-block-size: 44px;
+            border-radius: 10px;
+            font-family: var(--ui-font);
+            font-weight: 600;
+            font-size: 0.92rem;
+            background-color: #2563EB;
+            color: #FFFFFF !important;
+            border: 1px solid #1D4ED8;
+            box-shadow: 0 1px 2px rgba(20, 22, 30, 0.08);
             cursor: pointer;
+            padding-inline: 1.15rem;
+            padding-block: 0.5rem;
+        }
+
+        [data-testid="stFileUploaderDropzone"] button *,
+        [data-testid="stBaseButton-secondary"] * {
+            color: #FFFFFF !important;
+        }
+
+        [data-testid="stFileUploaderDropzone"] button:hover,
+        [data-testid="stBaseButton-secondary"]:hover {
+            background-color: #1D4ED8;
+            color: #FFFFFF !important;
+            border-color: #1E40AF;
+        }
+
+        [data-testid="stFileUploaderDropzone"] button:active,
+        [data-testid="stBaseButton-secondary"]:active {
+            background-color: #1E40AF;
+            color: #FFFFFF !important;
+            border-color: #1E40AF;
+        }
+
+        [data-testid="stFileUploaderDeleteBtn"] button {
+            min-block-size: 44px;
+            min-inline-size: 44px;
+            color: var(--ui-ink);
+            background-color: transparent;
+            border: none;
+            box-shadow: none;
         }
 
         [data-testid="stFileUploader"] button:focus-visible,
         button:focus-visible,
         [tabindex]:focus-visible {
-            outline: 3px solid var(--kopi-accent) !important;
+            outline: 3px solid var(--ui-accent) !important;
             outline-offset: 2px !important;
         }
 
-        [data-testid="stImage"] img {
-            border-radius: 6px;
-            border: 1px solid var(--kopi-border);
-            max-width: 100%;
-            height: auto;
+        .kosong-box {
+            background-color: var(--ui-card);
+            border: 1px solid var(--ui-border);
+            border-radius: 18px;
+            padding: 1.15rem 1.2rem;
+            margin-block-start: 0.9rem;
+            color: var(--ui-ink);
         }
 
-        .tabel-prob {
-            width: 100%;
-            border-collapse: collapse;
-            margin-top: 0.5rem;
+        .kosong-box strong {
+            display: block;
+            font-size: 1rem;
+            font-weight: 700;
+            line-height: 1.3;
+            margin-block-end: 0.25rem;
+            color: var(--ui-ink);
+        }
+
+        .kosong-box p {
+            margin: 0;
+            font-size: 0.9rem;
+            line-height: 1.45;
+            color: var(--ui-muted);
+            text-wrap: pretty;
+        }
+
+        .hasil-kartu {
+            border-radius: 18px;
+            padding: 1.15rem 1.25rem;
+            margin: 0.9rem 0 1rem 0;
             font-variant-numeric: tabular-nums;
-            background-color: #FFFFFF;
-            border: 1px solid var(--kopi-border);
         }
 
-        .tabel-prob th,
-        .tabel-prob td {
-            text-align: left;
-            padding: 0.6rem 0.8rem;
-            border-bottom: 1px solid var(--kopi-border);
-            color: var(--kopi-ink);
+        .hasil-good {
+            background-color: var(--norm-bg);
+            color: var(--norm-fg);
+        }
+
+        .hasil-defect {
+            background-color: var(--crack-bg);
+            color: var(--crack-fg);
+        }
+
+        .hasil-label-status {
+            display: inline-block;
+            font-size: 0.78rem;
+            font-weight: 700;
+            line-height: 1.2;
+            padding: 0.25rem 0.65rem;
+            border-radius: 10px;
+            background-color: rgba(255, 255, 255, 0.72);
+            color: inherit;
+            margin-block-end: 0.5rem;
+        }
+
+        .hasil-judul {
+            font-size: clamp(1.35rem, 1.05rem + 1.2vw, 1.85rem);
+            font-weight: 700;
+            line-height: 1.2;
+            letter-spacing: -0.02em;
+            margin: 0 0 0.3rem 0;
+            text-wrap: balance;
+        }
+
+        .hasil-rincian {
             font-size: 0.94rem;
+            font-weight: 500;
+            color: inherit;
+            margin: 0;
+            line-height: 1.45;
+            text-wrap: pretty;
         }
 
-        .tabel-prob th {
-            background-color: var(--kopi-surface);
+        [data-testid="stImage"] {
+            background-color: var(--ui-card);
+            border: 1px solid var(--ui-border);
+            border-radius: 16px;
+            padding: 0.65rem;
+        }
+
+        [data-testid="stImage"] img {
+            border-radius: 10px;
+            max-inline-size: 100%;
+            block-size: auto;
+            display: block;
+        }
+
+        [data-testid="stImageCaption"] {
+            font-size: 0.82rem;
             font-weight: 600;
+            color: var(--ui-muted);
+            padding-block-start: 0.45rem;
         }
 
-        .tabel-prob td.angka,
-        .tabel-prob th.angka {
-            text-align: right;
+        .rincian-card {
+            background-color: var(--ui-card);
+            border: 1px solid var(--ui-border);
+            border-radius: 18px;
+            padding: 1.05rem 1.15rem;
+            margin-block-start: 0.9rem;
+            font-variant-numeric: tabular-nums;
         }
 
-        @media (max-width: 640px) {
-            .hasil-kartu {
-                padding: 1rem;
+        .rincian-heading {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: baseline;
+            justify-content: space-between;
+            gap: 0.35rem 0.75rem;
+            margin-block-end: 0.85rem;
+        }
+
+        .rincian-heading h2 {
+            margin: 0;
+            font-size: 1.08rem;
+            font-weight: 700;
+            line-height: 1.25;
+            color: var(--ui-ink);
+        }
+
+        .rincian-top {
+            font-size: 0.84rem;
+            font-weight: 600;
+            color: var(--ui-muted);
+        }
+
+        .rincian-list {
+            list-style: none;
+            margin: 0;
+            padding: 0;
+            display: flex;
+            flex-direction: column;
+            gap: 0.75rem;
+        }
+
+        .rincian-item {
+            padding-block-start: 0.75rem;
+            border-block-start: 1px solid var(--ui-border);
+        }
+
+        .rincian-item:first-child {
+            padding-block-start: 0;
+            border-block-start: none;
+        }
+
+        .rincian-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 0.75rem;
+            margin-block-end: 0.4rem;
+        }
+
+        .rincian-nama-grup {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 0.45rem;
+            min-inline-size: 0;
+        }
+
+        .rincian-nama {
+            font-size: 0.94rem;
+            font-weight: 600;
+            color: var(--ui-ink);
+        }
+
+        .rincian-tag {
+            font-size: 0.76rem;
+            font-weight: 600;
+            padding: 0.15rem 0.5rem;
+            border-radius: 8px;
+        }
+
+        .tag-good {
+            background-color: var(--norm-bg);
+            color: var(--norm-fg);
+        }
+
+        .tag-berlubang {
+            background-color: var(--hole-bg);
+            color: var(--hole-fg);
+        }
+
+        .tag-retak {
+            background-color: var(--crack-bg);
+            color: var(--crack-fg);
+        }
+
+        .rincian-persen {
+            font-size: 0.94rem;
+            font-weight: 700;
+            color: var(--ui-ink);
+            white-space: nowrap;
+        }
+
+        .bar-track {
+            inline-size: 100%;
+            block-size: 8px;
+            background-color: var(--ui-bg);
+            border-radius: 999px;
+            overflow: clip;
+        }
+
+        .bar-fill {
+            block-size: 100%;
+            border-radius: 999px;
+        }
+
+        .bar-normal { background-color: var(--norm-bar); }
+        .bar-berlubang { background-color: var(--hole-bar); }
+        .bar-retak { background-color: var(--crack-bar); }
+
+        @media (max-width: 520px) {
+            .sesi-total-card {
+                padding: 0.9rem 1rem;
             }
-            .tabel-prob th,
-            .tabel-prob td {
-                padding: 0.5rem 0.6rem;
-                font-size: 0.88rem;
+            .sesi-pill {
+                padding: 0.75rem 0.7rem;
+            }
+            .hasil-kartu,
+            .rincian-card,
+            [data-testid="stFileUploader"] {
+                padding: 0.9rem 0.95rem;
             }
         }
 
@@ -474,92 +806,104 @@ def _terapkan_gaya_antarmuka() -> None:
                 transition-duration: 0.001ms !important;
             }
         }
+
+        @media (forced-colors: active) {
+            .sesi-total-card,
+            .sesi-pill,
+            .hasil-kartu,
+            .rincian-card,
+            .kosong-box {
+                border: 1px solid CanvasText;
+            }
+            .bar-track {
+                border: 1px solid CanvasText;
+            }
+            .bar-fill {
+                background-color: Highlight;
+            }
+        }
         </style>
         """,
         unsafe_allow_html=True,
     )
 
 
-def _tampilkan_grafik_probabilitas(daftar_kelas: list[dict]) -> None:
+def _render_statistik_sesi(slot: st.delta_generator.DeltaGenerator, statistik: dict) -> None:
+    slot.markdown(
+        f"""
+        <section class="sesi-panel" aria-label="Ringkasan pengujian sesi ini">
+            <div class="sesi-total-card">
+                <div>
+                    <p class="sesi-total-label">Total biji diuji</p>
+                </div>
+                <p class="sesi-total-angka">{statistik['total']} biji</p>
+            </div>
+            <div class="sesi-grid">
+                <article class="sesi-pill sesi-pill-normal">
+                    <span class="sesi-pill-label">Normal</span>
+                    <span class="sesi-pill-angka">{statistik['normal']}</span>
+                </article>
+                <article class="sesi-pill sesi-pill-berlubang">
+                    <span class="sesi-pill-label">Berlubang</span>
+                    <span class="sesi-pill-angka">{statistik['berlubang']}</span>
+                </article>
+                <article class="sesi-pill sesi-pill-retak">
+                    <span class="sesi-pill-label">Retak</span>
+                    <span class="sesi-pill-angka">{statistik['retak']}</span>
+                </article>
+            </div>
+        </section>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def _tampilkan_rincian_probabilitas(daftar_kelas: list[dict]) -> None:
     urut = sorted(daftar_kelas, key=lambda x: x["probabilitas"], reverse=True)
-    df = pd.DataFrame(
-        [
-            {
-                "Kelas": item["nama_tampil"],
-                "Kategori": item["kategori"],
-                "Persen": round(item["probabilitas"] * 100.0, 2),
-                "LabelPersen": f"{item['probabilitas'] * 100.0:.2f}%",
-            }
-            for item in urut
-        ]
-    )
+    teratas = urut[0]
+    label_teratas = _label_ringkas_kelas(teratas["nama_mentah"])
 
-    skala_warna = alt.Scale(
-        domain=[KATEGORI_GOOD, KATEGORI_DEFECT],
-        range=["#2E7D32", "#C62828"],
-    )
+    item_html = []
+    for item in urut:
+        kunci = _kunci_kelas(item["nama_mentah"])
+        nama_ringkas = html.escape(_label_ringkas_kelas(item["nama_mentah"]))
+        kategori = html.escape(item["kategori"])
+        persen = max(0.0, min(100.0, item["probabilitas"] * 100.0))
 
-    batang = (
-        alt.Chart(df)
-        .mark_bar(cornerRadiusEnd=4, height=28)
-        .encode(
-            x=alt.X(
-                "Persen:Q",
-                title="Probabilitas (%)",
-                scale=alt.Scale(domain=[0, 100]),
-            ),
-            y=alt.Y("Kelas:N", sort=None, title=None),
-            color=alt.Color("Kategori:N", scale=skala_warna, legend=None),
-            tooltip=[
-                alt.Tooltip("Kelas:N", title="Kelas"),
-                alt.Tooltip("Kategori:N", title="Kategori"),
-                alt.Tooltip("LabelPersen:N", title="Probabilitas"),
-            ],
+        if kunci == "normal":
+            tag_cls, bar_cls = "tag-good", "bar-normal"
+        elif kunci == "berlubang":
+            tag_cls, bar_cls = "tag-berlubang", "bar-berlubang"
+        else:
+            tag_cls, bar_cls = "tag-retak", "bar-retak"
+
+        item_html.append(
+            f'<li class="rincian-item">'
+            f'<div class="rincian-row">'
+            f'<div class="rincian-nama-grup">'
+            f'<span class="rincian-nama">{nama_ringkas}</span>'
+            f'<span class="rincian-tag {tag_cls}">{kategori}</span>'
+            f'</div>'
+            f'<span class="rincian-persen">{persen:.2f}%</span>'
+            f'</div>'
+            f'<div class="bar-track" role="progressbar" aria-label="{nama_ringkas}" '
+            f'aria-valuenow="{persen:.1f}" aria-valuemin="0" aria-valuemax="100">'
+            f'<div class="bar-fill {bar_cls}" style="width: {persen:.2f}%;"></div>'
+            f'</div>'
+            f'</li>'
         )
-    )
 
-    teks = (
-        alt.Chart(df)
-        .mark_text(align="left", baseline="middle", dx=6, color="#1F1813", fontSize=12)
-        .encode(
-            x="Persen:Q",
-            y=alt.Y("Kelas:N", sort=None),
-            text="LabelPersen:N",
-        )
-    )
-
-    grafik = (batang + teks).properties(height=max(140, 48 * len(df))).configure_view(
-        strokeWidth=0
-    ).configure_axis(
-        labelColor="#1F1813",
-        titleColor="#5A4A3F",
-        gridColor="#E7DEC8",
-    )
-
-    st.altair_chart(grafik, width="stretch")
-
-    baris_html = "".join(
-        (
-            f"<tr>"
-            f"<td>{html.escape(item['nama_tampil'])}</td>"
-            f"<td>{html.escape(item['kategori'])}</td>"
-            f"<td class='angka'>{item['probabilitas'] * 100:.2f}%</td>"
-            f"</tr>"
-        )
-        for item in urut
-    )
     st.markdown(
         f"""
-        <table class="tabel-prob" aria-label="Rincian probabilitas tiap kelas">
-            <thead>
-                <tr>
-                    <th>Kelas rinci</th>
-                    <th>Kategori mutu</th>
-                    <th class="angka">Probabilitas</th>
-                </tr>
-            </thead>
-            <tbody>{baris_html}</tbody>
-        </table>
+        <section class="rincian-card" aria-label="Rincian probabilitas kelas">
+            <div class="rincian-heading">
+                <h2>Rincian kelas</h2>
+                <span class="rincian-top">Tertinggi: {html.escape(label_teratas)} ({teratas['probabilitas'] * 100:.2f}%)</span>
+            </div>
+            <ul class="rincian-list">
+                {"".join(item_html)}
+            </ul>
+        </section>
         """,
         unsafe_allow_html=True,
     )
@@ -571,6 +915,22 @@ def main() -> None:
         layout="centered",
     )
     _terapkan_gaya_antarmuka()
+    _inisialisasi_statistik_sesi()
+
+    st.markdown(
+        """
+        <header class="app-header">
+            <div>
+                <h1>Klasifikasi Biji Kopi</h1>
+                <p class="app-subtitle">Uji mutu satu biji kopi dari foto</p>
+            </div>
+        </header>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    slot_statistik = st.empty()
+    _render_statistik_sesi(slot_statistik, st.session_state["statistik_sesi"])
 
     try:
         with st.spinner("Memuat model dan konfigurasi..."):
@@ -583,18 +943,18 @@ def main() -> None:
         return
 
     berkas = st.file_uploader(
-        "Unggah foto biji kopi (JPG, JPEG, PNG, WEBP, atau HEIC)",
+        "Unggah atau ambil foto biji kopi",
         type=["jpg", "jpeg", "png", "webp", "heic"],
-        help="Foto diproses langsung di memori dan tidak disimpan ke disk. "
-             "Di ponsel, pilih 'Ambil foto' untuk memotret dengan kamera bawaan (resolusi penuh).",
+        help="Format JPG, JPEG, PNG, WEBP, atau HEIC. Di ponsel, pilih kamera bawaan. Foto tidak disimpan.",
     )
 
     if berkas is None:
+        st.session_state["id_berkas_terakhir"] = None
         st.markdown(
             """
             <div class="kosong-box">
-                <strong>Belum ada foto.</strong>
-                <p>Ambil atau pilih satu foto biji kopi di atas untuk melihat hasil pemotongan masukan model, kategori mutu, dan probabilitas tiap kelas.</p>
+                <strong>Belum ada foto diuji</strong>
+                <p>Pilih satu foto biji kopi dengan latar polos dan cahaya merata.</p>
             </div>
             """,
             unsafe_allow_html=True,
@@ -608,12 +968,35 @@ def main() -> None:
                 raise ValueError("File yang diunggah kosong.")
             im_asli, arr_model, crop_gagal = praproses_gambar(data_bytes, berkas.name, konfig)
             hasil = prediksi_gambar(model, arr_model, konfig)
+            id_berkas = getattr(berkas, "file_id", None) or (
+                f"{berkas.name}:{len(data_bytes)}:{hashlib.blake2b(data_bytes, digest_size=8).hexdigest()}"
+            )
+            _catat_hasil_sesi(id_berkas, hasil)
+            _render_statistik_sesi(slot_statistik, st.session_state["statistik_sesi"])
     except (ValueError, RuntimeError) as err:
         st.error(str(err))
         return
     except Exception as err:
         st.error(f"Terjadi kesalahan saat memproses foto: {err}")
         return
+
+    kelas_kartu = "hasil-good" if hasil["adalah_good"] else "hasil-defect"
+    label_status = "✓ MUTU BAIK" if hasil["adalah_good"] else "! CACAT MUTU"
+    st.markdown(
+        f"""
+        <section class="hasil-kartu {kelas_kartu}" role="status" aria-live="polite">
+            <div class="hasil-label-status">{label_status}</div>
+            <div class="hasil-judul">{html.escape(hasil['kategori'])} {hasil['prob_kategori'] * 100:.0f}%</div>
+            <p class="hasil-rincian">{html.escape(hasil['ringkasan_teks'])}</p>
+        </section>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    if hasil["prob_kategori"] < BATAS_KEYAKINAN_RENDAH:
+        st.warning("Keyakinan rendah, coba foto ulang")
+    if konfig["crop_objek"] and crop_gagal:
+        st.warning("Biji tidak terdeteksi, dipakai potongan tengah foto")
 
     tinggi, lebar = konfig["img_size"]
     kol_asli, kol_model = st.columns(2)
@@ -626,31 +1009,7 @@ def main() -> None:
             width="stretch",
         )
 
-    kelas_kartu = "hasil-good" if hasil["adalah_good"] else "hasil-defect"
-    label_status = "MUTU BAIK" if hasil["adalah_good"] else "CACAT MUTU"
-    st.markdown(
-        f"""
-        <div class="hasil-kartu {kelas_kartu}" role="status" aria-live="polite">
-            <div class="hasil-label-status">{label_status}</div>
-            <div class="hasil-judul">{html.escape(hasil['kategori'])} {hasil['prob_kategori'] * 100:.0f}%</div>
-            <p class="hasil-rincian">{html.escape(hasil['ringkasan_teks'])}</p>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    if hasil["prob_kategori"] < BATAS_KEYAKINAN_RENDAH:
-        st.warning("Keyakinan rendah, coba foto ulang")
-    if konfig["crop_objek"] and crop_gagal:
-        st.warning("Biji tidak terdeteksi, dipakai potongan tengah foto")
-
-    st.subheader("Rincian kelas dan probabilitas")
-    kelas_teratas = max(hasil["daftar_kelas"], key=lambda x: x["probabilitas"])
-    st.write(
-        f"Kelas rinci tertinggi: **{kelas_teratas['nama_tampil']}** "
-        f"({kelas_teratas['probabilitas'] * 100:.2f}%)"
-    )
-    _tampilkan_grafik_probabilitas(hasil["daftar_kelas"])
+    _tampilkan_rincian_probabilitas(hasil["daftar_kelas"])
 
 
 if __name__ == "__main__":
