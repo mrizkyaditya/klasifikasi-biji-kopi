@@ -582,25 +582,12 @@ def main() -> None:
         st.error(f"Terjadi kesalahan saat menyiapkan model: {err}")
         return
 
-    sumber = st.radio(
-        "Sumber foto",
-        ["Kamera", "Unggah file"],
-        horizontal=True,
-        help="Kamera memotret langsung dari browser. Unggah file memakai foto yang sudah ada.",
+    berkas = st.file_uploader(
+        "Unggah foto biji kopi (JPG, JPEG, PNG, WEBP, atau HEIC)",
+        type=["jpg", "jpeg", "png", "webp", "heic"],
+        help="Foto diproses langsung di memori dan tidak disimpan ke disk. "
+             "Di ponsel, pilih 'Ambil foto' untuk memotret dengan kamera bawaan (resolusi penuh).",
     )
-    if sumber == "Kamera":
-        berkas = st.camera_input(
-            "Arahkan kamera ke satu biji, lalu ambil foto",
-            help="Foto diproses langsung di memori dan tidak disimpan ke disk.",
-        )
-  
-    else:
-        berkas = st.file_uploader(
-            "Unggah foto biji kopi (JPG, JPEG, PNG, WEBP, atau HEIC)",
-            type=["jpg", "jpeg", "png", "webp", "heic"],
-            help="Foto diproses langsung di memori dan tidak disimpan ke disk. "
-                 "Di ponsel, pilih 'Ambil foto' untuk memotret dengan kamera bawaan (resolusi penuh).",
-        )
 
     if berkas is None:
         st.markdown(
