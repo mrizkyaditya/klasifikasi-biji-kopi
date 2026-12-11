@@ -109,22 +109,25 @@ def muat_model_dan_konfigurasi() -> tuple[tf.keras.Model, dict]:
 # Fungsi pra-pemrosesan dipertahankan identik dengan pipeline training di Colab.
 def cari_bbox_objek(im: Image.Image):
     """Mencari kotak (x0, y0, x1, y1) yang membungkus biji pada foto latar polos.
-    Mengembalikan None bila biji tidak ditemukan."""
+    Deteksi memakai selisih KROMATISITAS (warna tanpa kecerahan) dari latar, sehingga bayangan
+    abu-abu dan gelap di sudut foto tidak terbaca sebagai biji. Mengembalikan None bila gagal."""
     W, H = im.size
     skala = max(1, min(W, H) // 300)
     kecil = np.asarray(im.reduce(skala), dtype=np.float32)
     h, w, _ = kecil.shape
+    kroma = kecil / (kecil.sum(-1, keepdims=True) + 1e-3) * 765.0
+    lum = kecil.mean(-1, keepdims=True)
+    fitur = np.concatenate([kroma[..., :2], 0.35 * lum], -1).reshape(-1, 3)
     yy, xx = np.mgrid[0:h, 0:w]
     xx = xx / max(w - 1, 1) * 2 - 1
     yy = yy / max(h - 1, 1) * 2 - 1
     A = np.stack([np.ones_like(xx), xx, yy, xx * xx, xx * yy, yy * yy], -1).reshape(-1, 6).astype(np.float32)
-    Y = kecil.reshape(-1, 3)
     pakai = np.ones(len(A), bool)
-    batas = 20.0
+    batas = 6.0
     for _ in range(4):
-        koef, *_ = np.linalg.lstsq(A[pakai], Y[pakai], rcond=None)
-        d = np.linalg.norm(Y - A @ koef, axis=1)
-        batas = max(20.0, 6.0 * float(np.median(d[pakai])))
+        koef, *_ = np.linalg.lstsq(A[pakai], fitur[pakai], rcond=None)
+        d = np.linalg.norm(fitur - A @ koef, axis=1)
+        batas = max(6.0, 6.0 * float(np.median(d[pakai])))
         baru = d < batas
         if baru.sum() < 0.3 * len(A):
             break
@@ -135,17 +138,19 @@ def cari_bbox_objek(im: Image.Image):
     lab, n = ndi.label(mask)
     if n == 0:
         return None
-    luas = ndi.sum(mask, lab, index=range(1, n + 1))
-    k = int(np.argmax(luas)) + 1
-    if luas[k - 1] < 0.0005 * mask.size or luas[k - 1] > 0.5 * mask.size:
+    idx = range(1, n + 1)
+    luas = np.asarray(ndi.sum(mask, lab, index=idx))
+    kuat = np.asarray(ndi.sum(d.reshape(h, w), lab, index=idx))
+    tepi = np.array([(s[0].start <= 1 or s[1].start <= 1 or s[0].stop >= h - 1 or s[1].stop >= w - 1)
+                     for s in ndi.find_objects(lab)])
+    layak = (luas >= 0.0005 * mask.size) & (luas <= 0.5 * mask.size)
+    kandidat = layak & ~tepi
+    if not kandidat.any():
         return None
+    k = int(np.argmax(np.where(kandidat, kuat, -1.0))) + 1
     ys, xs = np.where(lab == k)
-    return (
-        int(xs.min() * skala),
-        int(ys.min() * skala),
-        int((xs.max() + 1) * skala),
-        int((ys.max() + 1) * skala),
-    )
+    return (int(xs.min() * skala), int(ys.min() * skala),
+    int((xs.max() + 1) * skala), int((ys.max() + 1) * skala))
 
 
 def potong_persegi(im: Image.Image, bbox, crop_margin: float) -> Image.Image:
@@ -172,7 +177,7 @@ def muat_dan_potong(im: Image.Image, img_size: tuple[int, int], crop_margin: flo
 
 
 def normalize(img: tf.Tensor, model_name: str) -> tf.Tensor:
-    if model_name.startswith("MobileNetV3Large"):
+    if model_name.startswith("MobileNetV3"):
         return tf.cast(img, tf.float32)
     return tf.keras.applications.mobilenet_v2.preprocess_input(tf.cast(img, tf.float32))
 
