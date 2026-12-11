@@ -172,7 +172,7 @@ def muat_dan_potong(im: Image.Image, img_size: tuple[int, int], crop_margin: flo
 
 
 def normalize(img: tf.Tensor, model_name: str) -> tf.Tensor:
-    if model_name.startswith("MobileNetV3"):
+    if model_name.startswith("MobileNetV3Large"):
         return tf.cast(img, tf.float32)
     return tf.keras.applications.mobilenet_v2.preprocess_input(tf.cast(img, tf.float32))
 
