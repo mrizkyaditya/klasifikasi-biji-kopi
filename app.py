@@ -351,6 +351,7 @@ def _terapkan_gaya_antarmuka() -> None:
 
         html, body, .stApp, [class*="css"] {
             font-family: var(--ui-font);
+            margin: 0;
         }
 
         .stApp {
@@ -358,11 +359,16 @@ def _terapkan_gaya_antarmuka() -> None:
             color: var(--ui-ink);
         }
 
-        .block-container {
+        .block-container,
+        [data-testid="stMainBlockContainer"] {
             max-inline-size: 760px;
-            padding-block-start: clamp(1rem, 2.5vw, 2rem);
+            padding-block-start: clamp(3.5rem, 6vw, 5rem) !important;
             padding-block-end: 2.5rem;
             padding-inline: clamp(0.9rem, 3vw, 1.5rem);
+        }
+
+        [data-testid="stHeader"] {
+            background: transparent;
         }
 
         .stMarkdown, label {
@@ -382,6 +388,7 @@ def _terapkan_gaya_antarmuka() -> None:
 
         .app-header h1 {
             margin: 0;
+            padding: 0;
             font-size: clamp(1.4rem, 1.1rem + 1.2vw, 1.9rem);
             font-weight: 700;
             line-height: 1.2;
@@ -834,7 +841,7 @@ def _render_statistik_sesi(slot: st.delta_generator.DeltaGenerator, statistik: d
         <section class="sesi-panel" aria-label="Ringkasan pengujian sesi ini">
             <div class="sesi-total-card">
                 <div>
-                    <p class="sesi-total-label">Total biji diuji</p>
+                    <p class="sesi-total-label">Total Pengujian</p>
                 </div>
                 <p class="sesi-total-angka">{statistik['total']} biji</p>
             </div>
