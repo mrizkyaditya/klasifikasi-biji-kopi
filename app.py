@@ -23,7 +23,7 @@ except ImportError:
 
 KATEGORI_GOOD = "Good Beans"
 KATEGORI_DEFECT = "Defect Beans"
-BATAS_KEYAKINAN_RENDAH = 0.60
+BATAS_KEYAKINAN_RENDAH = 0.80
 
 
 def _cari_file(nama_file: str, folder_kandidat: tuple[str, ...] = ("model", "class")) -> Path:
@@ -175,12 +175,10 @@ def muat_dan_potong(im: Image.Image, img_size: tuple[int, int], crop_margin: flo
     im_resize = im_potong.resize((img_size[1], img_size[0]), Image.BICUBIC, reducing_gap=3.0)
     return np.asarray(im_resize, dtype=np.uint8), (bbox is None)
 
-
 def normalize(img: tf.Tensor, model_name: str) -> tf.Tensor:
     if model_name.startswith("MobileNetV3"):
         return tf.cast(img, tf.float32)
     return tf.keras.applications.mobilenet_v2.preprocess_input(tf.cast(img, tf.float32))
-
 
 def praproses_gambar(
     data_bytes: bytes,
@@ -1006,7 +1004,13 @@ def main() -> None:
     )
 
     if hasil["prob_kategori"] < BATAS_KEYAKINAN_RENDAH:
-        st.warning("Keyakinan rendah, coba foto ulang")
+        if hasil["adalah_good"]:
+            st.warning(
+                "Keyakinan rendah: biji mungkin memiliki cacat kecil. Foto ulang dari sisi atas "
+                "dan lebih dekat, atau periksa biji secara manual."
+            )
+        else:
+            st.warning("Keyakinan rendah, coba foto ulang")
     if konfig["crop_objek"] and crop_gagal:
         st.warning("Biji tidak terdeteksi, dipakai potongan tengah foto")
 
