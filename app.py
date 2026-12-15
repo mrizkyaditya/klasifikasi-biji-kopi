@@ -107,15 +107,17 @@ def muat_model_dan_konfigurasi() -> tuple[tf.keras.Model, dict]:
 
 
 # Fungsi pra-pemrosesan dipertahankan identik dengan pipeline training di Colab.
+# Jika detektor di notebook diubah, salin ulang fungsi ini dan latih ulang model.
 def cari_bbox_objek(im: Image.Image):
     """Mencari kotak (x0, y0, x1, y1) yang membungkus biji pada foto latar polos.
     Deteksi memakai selisih KROMATISITAS (warna tanpa kecerahan) dari latar, sehingga bayangan
-    abu-abu dan gelap di sudut foto tidak terbaca sebagai biji. Mengembalikan None bila gagal."""
+    abu-abu dan gelap di sudut foto tidak terbaca sebagai biji. Komponen yang berada dalam ~3% dari tepi foto diabaikan (sudut gelap, bayangan), dan biji dipilih
+    dari selisih warna saja, bukan kecerahan, dan harus berbentuk kompak (bukan pita memanjang). Mengembalikan None bila gagal."""
     W, H = im.size
-    skala = max(1, min(W, H) // 300)
+    skala = max(1, min(W, H) // 300)                       # analisis pada citra kecil agar cepat
     kecil = np.asarray(im.reduce(skala), dtype=np.float32)
     h, w, _ = kecil.shape
-    kroma = kecil / (kecil.sum(-1, keepdims=True) + 1e-3) * 765.0
+    kroma = kecil / (kecil.sum(-1, keepdims=True) + 1e-3) * 765.0      # warna tanpa kecerahan
     lum = kecil.mean(-1, keepdims=True)
     fitur = np.concatenate([kroma[..., :2], 0.35 * lum], -1).reshape(-1, 3)
     yy, xx = np.mgrid[0:h, 0:w]
@@ -124,33 +126,41 @@ def cari_bbox_objek(im: Image.Image):
     A = np.stack([np.ones_like(xx), xx, yy, xx * xx, xx * yy, yy * yy], -1).reshape(-1, 6).astype(np.float32)
     pakai = np.ones(len(A), bool)
     batas = 6.0
-    for _ in range(4):
+    for _ in range(4):                                     # regresi robust: buang piksel yang jauh dari latar
         koef, *_ = np.linalg.lstsq(A[pakai], fitur[pakai], rcond=None)
-        d = np.linalg.norm(fitur - A @ koef, axis=1)
+        d = np.linalg.norm(fitur - A @ koef, axis=1)       # jarak tiap piksel dari perkiraan latar
         batas = max(6.0, 6.0 * float(np.median(d[pakai])))
         baru = d < batas
         if baru.sum() < 0.3 * len(A):
             break
         pakai = baru
     mask = (d > batas).reshape(h, w)
-    mask = ndi.binary_opening(mask, structure=np.ones((3, 3)))
-    mask = ndi.binary_closing(mask, structure=np.ones((5, 5)))
+    mask = ndi.binary_opening(mask, structure=np.ones((3, 3)))     # buang bintik kecil
+    mask = ndi.binary_closing(mask, structure=np.ones((5, 5)))     # sambung bagian biji yang terputus
     lab, n = ndi.label(mask)
     if n == 0:
         return None
     idx = range(1, n + 1)
     luas = np.asarray(ndi.sum(mask, lab, index=idx))
-    kuat = np.asarray(ndi.sum(d.reshape(h, w), lab, index=idx))
-    tepi = np.array([(s[0].start <= 1 or s[1].start <= 1 or s[0].stop >= h - 1 or s[1].stop >= w - 1)
-                     for s in ndi.find_objects(lab)])
-    layak = (luas >= 0.0005 * mask.size) & (luas <= 0.5 * mask.size)
-    kandidat = layak & ~tepi
+    dk = np.linalg.norm(fitur[:, :2] - (A @ koef)[:, :2], axis=1).reshape(h, w)   # selisih warna saja (tanpa kecerahan)
+    kuat = np.asarray(ndi.sum(dk, lab, index=idx))                 # luas x kekuatan warna
+    rata = kuat / np.maximum(luas, 1)                              # rata-rata selisih warna per piksel
+    m = max(3, int(round(0.03 * min(h, w))))                       # toleransi tepi: sekitar 3% sisi pendek foto
+    tepi = np.array([(s[0].start <= m or s[1].start <= m or s[0].stop >= h - m or s[1].stop >= w - m)
+                     for s in ndi.find_objects(lab)])              # dekat/menyentuh tepi foto = bayangan/sudut
+    layak = (luas >= 0.0005 * mask.size) & (luas <= 0.5 * mask.size) & (rata >= 12.0)   # bayangan = beda terang saja, warnanya sama
+    kotak = ndi.find_objects(lab)
+    lebar  = np.array([s[1].stop - s[1].start for s in kotak], dtype=np.float32)
+    tinggi = np.array([s[0].stop - s[0].start for s in kotak], dtype=np.float32)
+    kompak = (np.maximum(lebar, tinggi) / np.maximum(np.minimum(lebar, tinggi), 1) <= 3.0) \
+             & (luas / (lebar * tinggi) >= 0.35)                   # biji itu kompak, bukan pita/garis memanjang
+    kandidat = layak & kompak & ~tepi
     if not kandidat.any():
         return None
     k = int(np.argmax(np.where(kandidat, kuat, -1.0))) + 1
     ys, xs = np.where(lab == k)
     return (int(xs.min() * skala), int(ys.min() * skala),
-    int((xs.max() + 1) * skala), int((ys.max() + 1) * skala))
+            int((xs.max() + 1) * skala), int((ys.max() + 1) * skala))
 
 
 def potong_persegi(im: Image.Image, bbox, crop_margin: float) -> Image.Image:

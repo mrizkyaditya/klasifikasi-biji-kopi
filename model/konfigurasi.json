@@ -2,11 +2,11 @@
   "model": "MobileNetV3Large",
   "weights": "imagenet",
   "img_size": [
-    224,
-    224
+    320,
+    320
   ],
   "crop_objek": true,
-  "crop_margin": 0.25,
+  "crop_margin": 0.2,
   "batch_size": 32,
   "seed": 42,
   "rasio_latih_validasi_uji": [
@@ -22,9 +22,9 @@
   "lapisan_dibuka": 30,
   "dropout": 0.3,
   "jumlah_citra": {
-    "latih": 885,
-    "validasi": 253,
-    "uji": 127
+    "latih": 906,
+    "validasi": 210,
+    "uji": 149
   },
-  "akurasi_uji": 0.9763779527559056
+  "akurasi_uji": 0.8053691275167785
 }
