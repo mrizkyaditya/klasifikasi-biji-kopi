@@ -23,7 +23,7 @@ except ImportError:
 
 KATEGORI_GOOD = "Good Beans"
 KATEGORI_DEFECT = "Defect Beans"
-BATAS_KEYAKINAN_RENDAH = 0.80
+BATAS_KEYAKINAN_RENDAH = 0.90
 
 
 def _cari_file(nama_file: str, folder_kandidat: tuple[str, ...] = ("model", "class")) -> Path:
@@ -316,21 +316,34 @@ def _inisialisasi_statistik_sesi() -> None:
             "normal": 0,
             "berlubang": 0,
             "retak": 0,
-        }
+        }cata
+    if "berkas_tercatat" not in st.session_state:
+        st.session_state["berkas_tercatat"] = set()
+
     if "id_berkas_terakhir" not in st.session_state:
         st.session_state["id_berkas_terakhir"] = None
 
 
 def _catat_hasil_sesi(id_berkas: str, hasil: dict) -> None:
-    if st.session_state.get("id_berkas_terakhir") == id_berkas:
+    tercatat = st.session_state["berkas_tercatat"]
+
+    if id_berkas in tercatat:
         return
+
     statistik = st.session_state["statistik_sesi"]
     statistik["total"] += 1
-    kelas_teratas = max(hasil["daftar_kelas"], key=lambda x: x["probabilitas"])
-    kunci = _kunci_kelas(kelas_teratas["nama_mentah"])
+
+    kelas = max(
+        hasil["daftar_kelas"],
+        key=lambda x: x["probabilitas"]
+    )
+
+    kunci = _kunci_kelas(kelas["nama_mentah"])
+
     if kunci in statistik:
         statistik[kunci] += 1
-    st.session_state["id_berkas_terakhir"] = id_berkas
+
+    tercatat.add(id_berkas)
 
 
 def _terapkan_gaya_antarmuka() -> None:
@@ -1000,29 +1013,53 @@ def main() -> None:
         st.error(f"Terjadi kesalahan saat memproses foto: {err}")
         return
 
-    kelas_kartu = "hasil-good" if hasil["adalah_good"] else "hasil-defect"
-    label_status = "✓ MUTU BAIK" if hasil["adalah_good"] else "! CACAT MUTU"
+
+    ambang = BATAS_KEYAKINAN
+    crop_berhasil = not (konfig["crop_objek"] and crop_gagal)
+
+    diterima = (
+        hasil["prob_kategori"] >= ambang
+        and crop_berhasil
+    )
+
+    if diterima:
+        kelas_kartu = "hasil-good" if hasil["adalah_good"] else "hasil-defect"
+        label_status = "✓ MUTU BAIK" if hasil["adalah_good"] else "! CACAT MUTU"
+        judul = f"{hasil['kategori']} {hasil['prob_kategori'] * 100:.1f}%"
+        rincian = hasil["ringkasan_teks"]
+
+    else:
+        kelas_kartu = "hasil-defect"
+        label_status = "PERLU PEMERIKSAAN ULANG"
+
+        if crop_gagal:
+            judul = "Objek tidak terdeteksi"
+            rincian = "Silakan unggah ulang foto dengan biji kopi terlihat jelas."
+        else:
+            judul = "Keyakinan prediksi rendah"
+            rincian = (
+                f"Prediksi sementara: {hasil['kategori']} "
+                f"({hasil['prob_kategori'] * 100:.1f}%). "
+                "Silakan foto ulang atau periksa secara manual."
+            )
+
     st.markdown(
         f"""
-        <section class="hasil-kartu {kelas_kartu}" role="status" aria-live="polite">
+        <section class="hasil-kartu {kelas_kartu}" role="status">
             <div class="hasil-label-status">{label_status}</div>
-            <div class="hasil-judul">{html.escape(hasil['kategori'])} {hasil['prob_kategori'] * 100:.0f}%</div>
-            <p class="hasil-rincian">{html.escape(hasil['ringkasan_teks'])}</p>
+            <div class="hasil-judul">{html.escape(judul)}</div>
+            <p class="hasil-rincian">{html.escape(rincian)}</p>
         </section>
         """,
         unsafe_allow_html=True,
     )
 
-    if hasil["prob_kategori"] < BATAS_KEYAKINAN_RENDAH:
-        if hasil["adalah_good"]:
-            st.warning(
-                "Keyakinan rendah: biji mungkin memiliki cacat kecil. Foto ulang dari sisi atas "
-                "dan lebih dekat, atau periksa biji secara manual."
-            )
-        else:
-            st.warning("Keyakinan rendah, coba foto ulang")
-    if konfig["crop_objek"] and crop_gagal:
-        st.warning("Biji tidak terdeteksi, dipakai potongan tengah foto")
+    if not diterima:
+        st.warning(
+            "Hasil belum diterima sebagai klasifikasi final. "
+            "Lakukan pemeriksaan ulang."
+        )
+
 
     tinggi, lebar = konfig["img_size"]
     kol_asli, kol_model = st.columns(2)

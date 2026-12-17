@@ -6,7 +6,7 @@
     320
   ],
   "crop_objek": true,
-  "crop_margin": 0.2,
+  "crop_margin": 0.1,
   "batch_size": 32,
   "seed": 42,
   "augmentasi": true,
@@ -32,19 +32,19 @@
   "lapisan_dibuka": 30,
   "dropout": 0.3,
   "jumlah_citra": {
-    "latih": 1187,
-    "validasi": 77,
+    "latih": 1084,
+    "validasi": 68,
     "uji": 0
   },
-  "jumlah_kelompok": 43,
+  "jumlah_kelompok": 42,
   "validasi_silang": {
     "lipatan": 5,
     "tag": "augmentasi",
-    "akurasi_rata": 0.702171069866376,
-    "akurasi_sd": 0.21559610326826092,
-    "f1_macro_rata": 0.654627539816659,
-    "akurasi_good_defect": 0.8393987341772152,
-    "cacat_lolos_persen": 11.0
+    "akurasi_rata": 0.7063645821858615,
+    "akurasi_sd": 0.19832917792338048,
+    "f1_macro_rata": 0.6302244628713375,
+    "akurasi_good_defect": 0.8880208333333334,
+    "cacat_lolos_persen": 10.3
   },
-  "akurasi_uji": 0.702171069866376
+  "akurasi_uji": 0.7063645821858615
 }
