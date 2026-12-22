@@ -316,7 +316,7 @@ def _inisialisasi_statistik_sesi() -> None:
             "normal": 0,
             "berlubang": 0,
             "retak": 0,
-        }cata
+        }
     if "berkas_tercatat" not in st.session_state:
         st.session_state["berkas_tercatat"] = set()
 
