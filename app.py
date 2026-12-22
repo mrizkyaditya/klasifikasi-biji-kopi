@@ -1014,7 +1014,7 @@ def main() -> None:
         return
 
 
-    ambang = BATAS_KEYAKINAN
+    ambang = BATAS_KEYAKINAN_RENDAH
     crop_berhasil = not (konfig["crop_objek"] and crop_gagal)
 
     diterima = (
