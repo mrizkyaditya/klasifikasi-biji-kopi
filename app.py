@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import streamlit as st
 import tensorflow as tf
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageDraw, ImageFont, ImageOps, UnidentifiedImageError
 from scipy import ndimage as ndi
 
 try:
@@ -21,9 +21,10 @@ except ImportError:
     HEIF_TERSEDIA = False
 
 
-KATEGORI_GOOD = "Good Beans"
-KATEGORI_DEFECT = "Defect Beans"
-BATAS_KEYAKINAN_RENDAH = 0.90
+STATUS_GOOD, STATUS_DEFECT, STATUS_RAGU = "Good", "Defect", "Ragu"
+BATAS_KEYAKINAN_RENDAH = 0.80   # bawaan zona "Ragu"; dapat diubah lewat sidebar
+UKURAN_BIJI_MIN_PX = 150        # biji lebih kecil dari ini (piksel) dianggap terlalu jauh
+MAKS_BIJI = 40                  # batas aman jumlah biji yang diproses per foto
 
 
 def _cari_file(nama_file: str, folder_kandidat: tuple[str, ...] = ("model", "class")) -> Path:
@@ -70,7 +71,8 @@ def _validasi_dan_ekstrak_konfigurasi(cfg: object, class_names: object, output_d
         "model_name": str(cfg.get("model", "")),
         "img_size": img_size,
         "crop_objek": bool(cfg.get("crop_objek", False)),
-        "crop_margin": float(cfg.get("crop_margin", 0.25)),
+        "crop_margin": float(cfg.get("crop_margin", 0.10)),
+        "ambang_good": min(max(float(cfg.get("ambang_good", 0.5)), 0.30), 0.90),
         "class_names": list(class_names),
     }
 
@@ -163,9 +165,8 @@ def cari_bbox_objek(im: Image.Image):
             int((xs.max() + 1) * skala), int((ys.max() + 1) * skala))
 
 
-def potong_persegi(im: Image.Image, bbox, crop_margin: float) -> Image.Image:
-    """Memotong kotak persegi di sekitar biji (ditambah margin). Tanpa bbox: persegi di tengah foto."""
-    W, H = im.size
+def _kotak_potong(W: int, H: int, bbox, crop_margin: float) -> tuple[int, int, int]:
+    """Hitung (kiri, atas, sisi) kotak persegi di sekitar biji. Tanpa bbox: persegi di tengah foto."""
     if bbox is None:
         s, cx, cy = min(W, H), W / 2, H / 2
     else:
@@ -175,33 +176,152 @@ def potong_persegi(im: Image.Image, bbox, crop_margin: float) -> Image.Image:
     s = int(min(max(s, 64), min(W, H)))
     left = int(round(min(max(cx - s / 2, 0), W - s)))
     top = int(round(min(max(cy - s / 2, 0), H - s)))
+    return left, top, s
+
+
+def potong_persegi(im: Image.Image, bbox, crop_margin: float) -> Image.Image:
+    """Memotong kotak persegi di sekitar biji (ditambah margin). Tanpa bbox: persegi di tengah foto."""
+    left, top, s = _kotak_potong(im.size[0], im.size[1], bbox, crop_margin)
     return im.crop((left, top, left + s, top + s))
 
 
-def muat_dan_potong(im: Image.Image, img_size: tuple[int, int], crop_margin: float) -> tuple[np.ndarray, bool]:
-    """Menjalankan crop objek dan resize BICUBIC sesuai pipeline training."""
-    bbox = cari_bbox_objek(im)
-    im_potong = potong_persegi(im, bbox, crop_margin)
-    im_resize = im_potong.resize((img_size[1], img_size[0]), Image.BICUBIC, reducing_gap=3.0)
-    return np.asarray(im_resize, dtype=np.uint8), (bbox is None)
+def _pisahkan_gabungan(komponen: np.ndarray, n_perkiraan: int, jari_jari: float) -> list[np.ndarray]:
+    """Memecah satu komponen yang tampaknya gabungan beberapa biji, memakai puncak transformasi jarak sebagai pusat biji."""
+    jarak = ndi.gaussian_filter(ndi.distance_transform_edt(komponen), 1.0)
+    puncak = (jarak == ndi.maximum_filter(jarak, size=5)) & komponen & (jarak > 0.3 * jarak.max())
+    lab_p, n_p = ndi.label(puncak)
+    if n_p < 2:
+        return [komponen]
+    pusat = []
+    for j in range(1, n_p + 1):
+        ys, xs = np.nonzero(lab_p == j)
+        pusat.append((float(jarak[lab_p == j].max()), float(ys.mean()), float(xs.mean())))
+    pusat.sort(reverse=True)
+    terpilih: list[tuple[float, float, float]] = []
+    for kuat, y, x in pusat:                              # puncak berdekatan dianggap satu biji
+        if all(np.hypot(y - y2, x - x2) >= 0.8 * jari_jari for _, y2, x2 in terpilih):
+            terpilih.append((kuat, y, x))
+        if len(terpilih) == n_perkiraan:
+            break
+    if len(terpilih) < 2:
+        return [komponen]
+    # Tiap piksel diberikan ke puncak terdekat, dibobot ukuran biji (jarak dibagi jari-jari puncak).
+    ys, xs = np.nonzero(komponen)
+    biaya = np.stack([np.hypot(ys - y, xs - x) / max(kuat, 1.0) for kuat, y, x in terpilih], axis=1)
+    pemilik = biaya.argmin(axis=1)
+    bagian = []
+    for j in range(len(terpilih)):
+        m = np.zeros(komponen.shape, bool)
+        m[ys[pemilik == j], xs[pemilik == j]] = True
+        bagian.append(m)
+    return bagian
+
+
+def cari_semua_bbox(im: Image.Image) -> tuple[list[tuple[int, int, int, int]], dict]:
+    """Mencari kotak semua biji pada foto latar polos (beberapa biji tersebar).
+    Memakai pemodelan latar yang sama dengan cari_bbox_objek (selisih kromatisitas dari latar).
+    Komponen yang menyentuh tepi foto dan bintik kecil diabaikan; komponen yang terlalu besar
+    dibandingkan biji lain dipecah per pusat biji. Kotak diurutkan dari atas ke bawah, kiri ke kanan."""
+    W, H = im.size
+    skala = max(1, min(W, H) // 300)
+    kecil = np.asarray(im.reduce(skala), dtype=np.float32)
+    h, w, _ = kecil.shape
+    kroma = kecil / (kecil.sum(-1, keepdims=True) + 1e-3) * 765.0
+    lum = kecil.mean(-1, keepdims=True)
+    fitur = np.concatenate([kroma[..., :2], 0.35 * lum], -1).reshape(-1, 3)
+    yy, xx = np.mgrid[0:h, 0:w]
+    xx = xx / max(w - 1, 1) * 2 - 1
+    yy = yy / max(h - 1, 1) * 2 - 1
+    A = np.stack([np.ones_like(xx), xx, yy, xx * xx, xx * yy, yy * yy], -1).reshape(-1, 6).astype(np.float32)
+    pakai = np.ones(len(A), bool)
+    batas = 6.0
+    for _ in range(4):
+        koef, *_ = np.linalg.lstsq(A[pakai], fitur[pakai], rcond=None)
+        d = np.linalg.norm(fitur - A @ koef, axis=1)
+        batas = max(6.0, 6.0 * float(np.median(d[pakai])))
+        baru = d < batas
+        if baru.sum() < 0.3 * len(A):
+            break
+        pakai = baru
+    mask = (d > batas).reshape(h, w)
+    mask = ndi.binary_opening(mask, structure=np.ones((3, 3)))
+    mask = ndi.binary_closing(mask, structure=np.ones((5, 5)))
+    lab, n = ndi.label(mask)
+    info = {"dipisah": 0, "tepi_diabaikan": 0, "ukuran_median_px": 0.0}
+    if n == 0:
+        return [], info
+
+    idx = range(1, n + 1)
+    luas = np.asarray(ndi.sum(mask, lab, index=idx))
+    dk = np.linalg.norm(fitur[:, :2] - (A @ koef)[:, :2], axis=1).reshape(h, w)
+    rata = np.asarray(ndi.sum(dk, lab, index=idx)) / np.maximum(luas, 1)
+    kotak = ndi.find_objects(lab)
+    m = max(3, int(round(0.03 * min(h, w))))
+    tepi = np.array([(s[0].start <= m or s[1].start <= m or s[0].stop >= h - m or s[1].stop >= w - m)
+                     for s in kotak])
+    lebar = np.array([s[1].stop - s[1].start for s in kotak], dtype=np.float32)
+    tinggi = np.array([s[0].stop - s[0].start for s in kotak], dtype=np.float32)
+    rasio = np.maximum(lebar, tinggi) / np.maximum(np.minimum(lebar, tinggi), 1)
+    isi = luas / np.maximum(lebar * tinggi, 1)
+
+    layak = (luas >= 0.0005 * mask.size) & (luas <= 0.5 * mask.size) & (rata >= 12.0)
+    info["tepi_diabaikan"] = int((layak & tepi).sum())
+    dasar = layak & ~tepi
+    if not dasar.any():
+        return [], info
+
+    padat = dasar & (rasio <= 2.0) & (isi >= 0.6)
+    acuan = float(np.median(luas[padat if padat.any() else dasar]))    # luas biji "tipikal"
+    jari = float(np.sqrt(acuan / np.pi))
+
+    hasil: list[tuple[int, int, int, int]] = []
+    for i in np.flatnonzero(dasar):
+        if luas[i] < 0.3 * acuan or luas[i] > 12 * acuan:
+            continue                                                    # bintik atau objek raksasa (tepi kertas)
+        s = kotak[i]
+        if luas[i] > 1.7 * acuan:                                       # kemungkinan beberapa biji bersentuhan
+            komponen = (lab[s] == i + 1)
+            n_est = int(min(6, max(2, round(luas[i] / acuan))))
+            bagian = _pisahkan_gabungan(komponen, n_est, jari)
+            if len(bagian) > 1:
+                info["dipisah"] += len(bagian) - 1
+            for b in bagian:
+                if b.sum() < 0.3 * acuan:
+                    continue
+                ys, xs = np.nonzero(b)
+                hasil.append((int((xs.min() + s[1].start) * skala), int((ys.min() + s[0].start) * skala),
+                              int((xs.max() + 1 + s[1].start) * skala), int((ys.max() + 1 + s[0].start) * skala)))
+        elif rasio[i] <= 3.0 and isi[i] >= 0.35:                        # biji itu kompak, bukan pita memanjang
+            hasil.append((int(s[1].start * skala), int(s[0].start * skala),
+                          int(s[1].stop * skala), int(s[0].stop * skala)))
+
+    if hasil:                                                           # urut baca: baris dari atas, lalu kiri ke kanan
+        tinggi_med = float(np.median([b[3] - b[1] for b in hasil]))
+        hasil.sort(key=lambda b: (b[1] + b[3]) / 2)
+        baris, terakhir_y = [], None
+        for b in hasil:
+            cy = (b[1] + b[3]) / 2
+            if terakhir_y is None or cy - terakhir_y > 0.6 * tinggi_med:
+                baris.append([])
+            baris[-1].append(b)
+            terakhir_y = cy if terakhir_y is None or cy - terakhir_y > 0.6 * tinggi_med else terakhir_y
+        hasil = [b for r in baris for b in sorted(r, key=lambda b: (b[0] + b[2]) / 2)]
+        info["ukuran_median_px"] = float(np.median([max(b[2] - b[0], b[3] - b[1]) for b in hasil]))
+    return hasil, info
+
 
 def normalize(img: tf.Tensor, model_name: str) -> tf.Tensor:
     if model_name.startswith("MobileNetV3"):
         return tf.cast(img, tf.float32)
     return tf.keras.applications.mobilenet_v2.preprocess_input(tf.cast(img, tf.float32))
 
-def praproses_gambar(
-    data_bytes: bytes,
-    nama_file: str,
-    konfig: dict,
-) -> tuple[Image.Image, np.ndarray, bool]:
-    """Membuka foto dari memori, EXIF transpose, RGB, crop bila aktif, dan resize."""
+def _buka_gambar(data_bytes: bytes, nama_file: str, konfig: dict) -> tuple[Image.Image, Image.Image]:
+    """Membuka foto dari memori. Mengembalikan (foto tegak untuk tampilan dan crop, foto untuk model)."""
     ekstensi = Path(nama_file).suffix.lower()
     if ekstensi in {".heic", ".heif"} and not HEIF_TERSEDIA:
         raise RuntimeError(
             "Dukungan format HEIC belum tersedia. Pasang paket 'pillow-heif' sesuai requirements.txt."
         )
-
     try:
         with Image.open(io.BytesIO(data_bytes)) as im_mentah:
             im_tegak = ImageOps.exif_transpose(im_mentah).convert("RGB")
@@ -212,80 +332,129 @@ def praproses_gambar(
         raise ValueError(
             "File gambar tidak dapat dibaca atau rusak. Pastikan file adalah foto JPG, JPEG, PNG, WEBP, atau HEIC yang valid."
         ) from err
+    return im_tegak, im_model
 
+
+def _prediksi_batch(model: tf.keras.Model, larik: np.ndarray, konfig: dict) -> np.ndarray:
+    """Probabilitas semua kelas untuk setiap potongan biji. Bentuk keluaran: (jumlah_biji, jumlah_kelas)."""
+    hasil = []
+    for awal in range(0, len(larik), 16):
+        masukan = normalize(tf.constant(larik[awal:awal + 16]), konfig["model_name"])
+        hasil.append(model(masukan, training=False).numpy().astype(float))
+    return np.concatenate(hasil, axis=0) if hasil else np.zeros((0, len(konfig["class_names"])))
+
+
+def analisis_foto(data_bytes: bytes, nama_file: str, model: tf.keras.Model, konfig: dict) -> dict:
+    """Mendeteksi semua biji pada satu foto, memotong tiap biji seperti pipeline training, lalu memprediksinya."""
+    im_tegak, im_model = _buka_gambar(data_bytes, nama_file, konfig)
     img_size = konfig["img_size"]
-    if konfig["crop_objek"]:
-        arr_uint8, crop_gagal = muat_dan_potong(im_model, img_size, konfig["crop_margin"])
-    else:
-        img_t = tf.image.resize(
-            np.asarray(im_model, dtype=np.uint8),
-            img_size,
-            method="bilinear",
-            antialias=True,
-        )
-        arr_uint8 = tf.cast(tf.round(img_t), tf.uint8).numpy()
-        crop_gagal = False
 
     # Foto asli untuk tampilan saja: diperkecil agar halaman ringan (foto 12 MP tidak dikirim utuh).
     im_tampil = im_tegak.copy()
     im_tampil.thumbnail((1000, 1000))
-    return im_tampil, arr_uint8, crop_gagal
+    faktor = im_tampil.size[0] / im_tegak.size[0]
 
+    info = {"dipisah": 0, "tepi_diabaikan": 0, "ukuran_median_px": 0.0}
+    bbox_list: list = []
+    bersinggungan: list[bool] = []
+    if konfig["crop_objek"]:
+        bbox_list, info = cari_semua_bbox(im_tegak)
+        terpotong = len(bbox_list) > MAKS_BIJI
+        bbox_list = bbox_list[:MAKS_BIJI]
+        W, H = im_tegak.size
+        crops = []
+        for k, bb in enumerate(bbox_list):
+            crops.append(np.asarray(
+                potong_persegi(im_tegak, bb, konfig["crop_margin"]).resize(
+                    (img_size[1], img_size[0]), Image.BICUBIC, reducing_gap=3.0), dtype=np.uint8))
+            kiri, atas, s = _kotak_potong(W, H, bb, konfig["crop_margin"])
+            bersinggungan.append(any(
+                j != k and b[0] < kiri + s and b[2] > kiri and b[1] < atas + s and b[3] > atas
+                for j, b in enumerate(bbox_list)))
+    else:
+        terpotong = False
+        img_t = tf.image.resize(np.asarray(im_model, dtype=np.uint8), img_size, method="bilinear", antialias=True)
+        crops = [tf.cast(tf.round(img_t), tf.uint8).numpy()]
+        bbox_list, bersinggungan = [None], [False]
 
-def prediksi_gambar(
-    model: tf.keras.Model,
-    arr_uint8: np.ndarray,
-    konfig: dict,
-) -> dict:
-    """Menjalankan inferensi dan mengelompokkan probabilitas ke Good Beans vs Defect Beans."""
-    batch = tf.expand_dims(arr_uint8, axis=0)
-    masukan = normalize(batch, konfig["model_name"])
-    probs = model(masukan, training=False).numpy()[0].astype(float)
-
-    class_names = konfig["class_names"]
-    daftar_kelas = []
-    prob_good = 0.0
-    prob_defect = 0.0
-
-    for nama_mentah, prob in zip(class_names, probs):
-        adalah_normal = "normal" in nama_mentah.lower()
-        kategori_kelas = KATEGORI_GOOD if adalah_normal else KATEGORI_DEFECT
-        if adalah_normal:
-            prob_good += prob
-        else:
-            prob_defect += prob
-        daftar_kelas.append(
-            {
-                "nama_mentah": nama_mentah,
-                "nama_tampil": _format_nama_kelas(nama_mentah),
-                "kategori": kategori_kelas,
-                "probabilitas": prob,
-            }
-        )
-
-    adalah_good = prob_good >= prob_defect
-    kategori_utama = KATEGORI_GOOD if adalah_good else KATEGORI_DEFECT
-    prob_utama = prob_good if adalah_good else prob_defect
-
-    kontributor = sorted(
-        [item for item in daftar_kelas if item["kategori"] == kategori_utama],
-        key=lambda x: x["probabilitas"],
-        reverse=True,
-    )
-    rincian_teks = ", ".join(
-        f"{item['nama_tampil']} {item['probabilitas'] * 100:.0f}%"
-        for item in kontributor
-    )
-
+    larik = np.stack(crops) if crops else np.zeros((0, img_size[0], img_size[1], 3), np.uint8)
     return {
-        "kategori": kategori_utama,
-        "adalah_good": adalah_good,
-        "prob_kategori": prob_utama,
-        "prob_good": prob_good,
-        "prob_defect": prob_defect,
-        "ringkasan_teks": f"{kategori_utama} {prob_utama * 100:.0f}% ({rincian_teks})",
-        "daftar_kelas": daftar_kelas,
+        "im_tampil": im_tampil,
+        "faktor_tampil": faktor,
+        "bbox": bbox_list,
+        "crops": larik,
+        "probs": _prediksi_batch(model, larik, konfig),
+        "bersinggungan": bersinggungan,
+        "terpotong": terpotong,
+        "info": info,
     }
+
+
+def putuskan(probs: np.ndarray, class_names: list[str], ambang_good: float, ambang_yakin: float) -> list[dict]:
+    """Keputusan per biji: Good, Defect, atau Ragu (keyakinan di bawah ambang_yakin)."""
+    idx_normal = [i for i, n in enumerate(class_names) if "normal" in n.lower()]
+    idx_cacat = [i for i in range(len(class_names)) if i not in idx_normal]
+    keputusan = []
+    for no, p in enumerate(probs, start=1):
+        p_good = float(p[idx_normal].sum())
+        yakin = max(p_good, 1.0 - p_good)
+        sementara_good = p_good >= ambang_good
+        if yakin < ambang_yakin:
+            status = STATUS_RAGU
+        else:
+            status = STATUS_GOOD if sementara_good else STATUS_DEFECT
+        jenis_cacat = ""
+        if idx_cacat:
+            i_cacat = max(idx_cacat, key=lambda i: p[i])
+            jenis_cacat = _label_ringkas_kelas(class_names[i_cacat])
+        if status == STATUS_GOOD:
+            jenis = "Normal"
+        elif status == STATUS_DEFECT:
+            jenis = jenis_cacat
+        else:
+            jenis = "Normal?" if sementara_good else f"{jenis_cacat}?"
+        keputusan.append({"no": no, "status": status, "jenis": jenis, "p_good": p_good, "yakin": yakin,
+                          "kunci_jenis": _kunci_kelas(class_names[i_cacat]) if (status == STATUS_DEFECT and idx_cacat) else
+                                         ("normal" if status == STATUS_GOOD else "")})
+    return keputusan
+
+
+def ringkas_keputusan(keputusan: list[dict]) -> dict:
+    ringkas = {"total": len(keputusan), "good": 0, "defect": 0, "ragu": 0, "normal": 0, "berlubang": 0, "retak": 0}
+    for k in keputusan:
+        if k["status"] == STATUS_GOOD:
+            ringkas["good"] += 1
+            ringkas["normal"] += 1
+        elif k["status"] == STATUS_DEFECT:
+            ringkas["defect"] += 1
+            if k["kunci_jenis"] in ringkas:
+                ringkas[k["kunci_jenis"]] += 1
+        else:
+            ringkas["ragu"] += 1
+    return ringkas
+
+
+WARNA_STATUS = {STATUS_GOOD: "#15803D", STATUS_DEFECT: "#B91C1C", STATUS_RAGU: "#6B7280"}
+
+
+def gambar_anotasi(hasil_analisis: dict, keputusan: list[dict]) -> Image.Image:
+    """Menggambar kotak dan nomor tiap biji pada foto tampilan."""
+    gambar = hasil_analisis["im_tampil"].copy()
+    gambar_draw = ImageDraw.Draw(gambar)
+    try:
+        huruf = ImageFont.load_default(size=max(14, gambar.size[0] // 45))
+    except TypeError:
+        huruf = ImageFont.load_default()
+    f = hasil_analisis["faktor_tampil"]
+    for bb, k in zip(hasil_analisis["bbox"], keputusan):
+        if bb is None:
+            continue
+        warna = WARNA_STATUS[k["status"]]
+        kotak = tuple(int(v * f) for v in bb)
+        gambar_draw.rectangle(kotak, outline=warna, width=max(3, gambar.size[0] // 300))
+        gambar_draw.text((kotak[0] + 4, max(kotak[1] - 2 - max(14, gambar.size[0] // 45), 0)),
+                         str(k["no"]), fill=warna, font=huruf, stroke_width=2, stroke_fill="#FFFFFF")
+    return gambar
 
 
 def _kunci_kelas(nama_mentah: str) -> str:
@@ -307,43 +476,6 @@ def _label_ringkas_kelas(nama_mentah: str) -> str:
     }
     kunci = _kunci_kelas(nama_mentah)
     return peta.get(kunci, _format_nama_kelas(nama_mentah))
-
-
-def _inisialisasi_statistik_sesi() -> None:
-    if "statistik_sesi" not in st.session_state:
-        st.session_state["statistik_sesi"] = {
-            "total": 0,
-            "normal": 0,
-            "berlubang": 0,
-            "retak": 0,
-        }
-    if "berkas_tercatat" not in st.session_state:
-        st.session_state["berkas_tercatat"] = set()
-
-    if "id_berkas_terakhir" not in st.session_state:
-        st.session_state["id_berkas_terakhir"] = None
-
-
-def _catat_hasil_sesi(id_berkas: str, hasil: dict) -> None:
-    tercatat = st.session_state["berkas_tercatat"]
-
-    if id_berkas in tercatat:
-        return
-
-    statistik = st.session_state["statistik_sesi"]
-    statistik["total"] += 1
-
-    kelas = max(
-        hasil["daftar_kelas"],
-        key=lambda x: x["probabilitas"]
-    )
-
-    kunci = _kunci_kelas(kelas["nama_mentah"])
-
-    if kunci in statistik:
-        statistik[kunci] += 1
-
-    tercatat.add(id_berkas)
 
 
 def _terapkan_gaya_antarmuka() -> None:
@@ -861,13 +993,33 @@ def _terapkan_gaya_antarmuka() -> None:
     )
 
 
+def _inisialisasi_statistik_sesi() -> None:
+    # riwayat: {id_berkas: probabilitas semua biji pada foto itu}. Hitungan sesi dihitung ulang dari sini
+    # setiap kali ambang diubah, sehingga angka di ringkasan selalu sama dengan keputusan yang ditampilkan.
+    if "riwayat" not in st.session_state:
+        st.session_state["riwayat"] = {}
+    if "analisis_terakhir" not in st.session_state:
+        st.session_state["analisis_terakhir"] = None
+    if "id_diabaikan" not in st.session_state:
+        st.session_state["id_diabaikan"] = set()    # foto yang sudah ada saat hitungan diatur ulang
+
+
+def _hitung_statistik_sesi(konfig: dict, ambang_good: float, ambang_yakin: float) -> dict:
+    semua = []
+    for probs in st.session_state["riwayat"].values():
+        semua.extend(putuskan(probs, konfig["class_names"], ambang_good, ambang_yakin))
+    return ringkas_keputusan(semua)
+
+
 def _render_statistik_sesi(slot: st.delta_generator.DeltaGenerator, statistik: dict) -> None:
+    catatan = f'<p class="sesi-total-catatan">Ragu (periksa manual): {statistik["ragu"]} biji</p>'
     slot.markdown(
         f"""
         <section class="sesi-panel" aria-label="Ringkasan pengujian sesi ini">
             <div class="sesi-total-card">
                 <div>
                     <p class="sesi-total-label">Total Pengujian</p>
+                    {catatan}
                 </div>
                 <p class="sesi-total-angka">{statistik['total']} biji</p>
             </div>
@@ -891,55 +1043,66 @@ def _render_statistik_sesi(slot: st.delta_generator.DeltaGenerator, statistik: d
     )
 
 
-def _tampilkan_rincian_probabilitas(daftar_kelas: list[dict]) -> None:
-    urut = sorted(daftar_kelas, key=lambda x: x["probabilitas"], reverse=True)
-    teratas = urut[0]
-    label_teratas = _label_ringkas_kelas(teratas["nama_mentah"])
+def _tampilkan_hasil_foto(hasil_analisis: dict, keputusan: list[dict]) -> None:
+    ringkas = ringkas_keputusan(keputusan)
+    n = ringkas["total"]
 
-    item_html = []
-    for item in urut:
-        kunci = _kunci_kelas(item["nama_mentah"])
-        nama_ringkas = html.escape(_label_ringkas_kelas(item["nama_mentah"]))
-        kategori = html.escape(item["kategori"])
-        persen = max(0.0, min(100.0, item["probabilitas"] * 100.0))
-
-        if kunci == "normal":
-            tag_cls, bar_cls = "tag-good", "bar-normal"
-        elif kunci == "berlubang":
-            tag_cls, bar_cls = "tag-berlubang", "bar-berlubang"
-        else:
-            tag_cls, bar_cls = "tag-retak", "bar-retak"
-
-        item_html.append(
-            f'<li class="rincian-item">'
-            f'<div class="rincian-row">'
-            f'<div class="rincian-nama-grup">'
-            f'<span class="rincian-nama">{nama_ringkas}</span>'
-            f'<span class="rincian-tag {tag_cls}">{kategori}</span>'
-            f'</div>'
-            f'<span class="rincian-persen">{persen:.2f}%</span>'
-            f'</div>'
-            f'<div class="bar-track" role="progressbar" aria-label="{nama_ringkas}" '
-            f'aria-valuenow="{persen:.1f}" aria-valuemin="0" aria-valuemax="100">'
-            f'<div class="bar-fill {bar_cls}" style="width: {persen:.2f}%;"></div>'
-            f'</div>'
-            f'</li>'
-        )
-
+    if n == 0:
+        kelas_kartu, label_status = "hasil-defect", "OBJEK TIDAK TERDETEKSI"
+        judul = "Tidak ada biji terdeteksi"
+        rincian = "Gunakan latar polos terang dengan cahaya merata, beri jarak antarbiji, dan jauhkan biji dari tepi foto."
+    else:
+        bersih = ringkas["defect"] == 0 and ringkas["ragu"] == 0
+        kelas_kartu = "hasil-good" if bersih else "hasil-defect"
+        label_status = "✓ SEMUA MUTU BAIK" if bersih else "! ADA BIJI CACAT ATAU RAGU"
+        judul = f"{n} biji terdeteksi"
+        rincian = f"Good {ringkas['good']} | Defect {ringkas['defect']} | Ragu {ringkas['ragu']}"
     st.markdown(
         f"""
-        <section class="rincian-card" aria-label="Rincian probabilitas kelas">
-            <div class="rincian-heading">
-                <h2>Rincian kelas</h2>
-                <span class="rincian-top">Tertinggi: {html.escape(label_teratas)} ({teratas['probabilitas'] * 100:.2f}%)</span>
-            </div>
-            <ul class="rincian-list">
-                {"".join(item_html)}
-            </ul>
+        <section class="hasil-kartu {kelas_kartu}" role="status">
+            <div class="hasil-label-status">{label_status}</div>
+            <div class="hasil-judul">{html.escape(judul)}</div>
+            <p class="hasil-rincian">{html.escape(rincian)}</p>
         </section>
         """,
         unsafe_allow_html=True,
     )
+
+    info = hasil_analisis["info"]
+    if hasil_analisis["terpotong"]:
+        st.warning(f"Biji terlalu banyak; hanya {MAKS_BIJI} biji pertama yang diproses.")
+    if n and 0 < info["ukuran_median_px"] < UKURAN_BIJI_MIN_PX:
+        st.warning(
+            f"Biji tampak kecil di foto (sekitar {info['ukuran_median_px']:.0f} piksel). "
+            "Dekatkan kamera atau unggah foto resolusi penuh, karena model dilatih dengan biji yang lebih besar."
+        )
+    if info["dipisah"]:
+        st.info(f"{info['dipisah']} biji yang bersentuhan dipisahkan otomatis. Beri jarak antarbiji agar hitungan lebih andal.")
+    if info["tepi_diabaikan"]:
+        st.info(f"{info['tepi_diabaikan']} objek di tepi foto diabaikan karena terpotong. Geser biji ke tengah bila itu biji.")
+    if any(hasil_analisis["bersinggungan"]):
+        nomor = ", ".join(str(i + 1) for i, b in enumerate(hasil_analisis["bersinggungan"]) if b)
+        st.info(f"Biji nomor {nomor} sangat dekat dengan biji lain, sehingga potongannya memuat bagian biji tetangga. "
+                "Prediksinya kurang andal.")
+    if not n:
+        return
+
+    st.image(gambar_anotasi(hasil_analisis, keputusan),
+             caption="Hasil deteksi: hijau Good, merah Defect, abu-abu Ragu", width="stretch")
+
+    import pandas as pd
+    tabel = pd.DataFrame([{
+        "No": k["no"], "Status": k["status"], "Jenis": k["jenis"],
+        "Keyakinan": f"{k['yakin'] * 100:.0f}%", "Peluang Good": f"{k['p_good'] * 100:.0f}%",
+        "Dekat biji lain": "ya" if b else "",
+    } for k, b in zip(keputusan, hasil_analisis["bersinggungan"])])
+    st.dataframe(tabel, hide_index=True, width="stretch")
+
+    with st.expander("Lihat potongan tiap biji (masukan model)"):
+        kolom = st.columns(4)
+        for i, (arr, k) in enumerate(zip(hasil_analisis["crops"], keputusan)):
+            with kolom[i % 4]:
+                st.image(arr, caption=f"{k['no']}. {k['status']} ({k['yakin'] * 100:.0f}%)", width="stretch")
 
 
 def main() -> None:
@@ -955,7 +1118,7 @@ def main() -> None:
         <header class="app-header">
             <div>
                 <h1>Klasifikasi Biji Kopi</h1>
-                <p class="app-subtitle">Uji mutu satu biji kopi dari foto</p>
+                <p class="app-subtitle">Hitung dan uji mutu beberapa biji kopi dari satu foto</p>
             </div>
         </header>
         """,
@@ -963,7 +1126,6 @@ def main() -> None:
     )
 
     slot_statistik = st.empty()
-    _render_statistik_sesi(slot_statistik, st.session_state["statistik_sesi"])
 
     try:
         with st.spinner("Memuat model dan konfigurasi..."):
@@ -975,19 +1137,44 @@ def main() -> None:
         st.error(f"Terjadi kesalahan saat menyiapkan model: {err}")
         return
 
-    berkas = st.file_uploader(
-        "Unggah atau ambil foto biji kopi",
-        type=["jpg", "jpeg", "png", "webp", "heic"],
-        help="Format JPG, JPEG, PNG, WEBP, atau HEIC. Di ponsel, pilih kamera bawaan. Foto tidak disimpan.",
-    )
+    with st.sidebar:
+        st.header("Pengaturan keputusan")
+        ambang_good = st.slider(
+            "Ambang Good (peluang Good minimal)", 0.30, 0.90, float(konfig["ambang_good"]), 0.05,
+            help="Biji dinyatakan Good bila peluang Good minimal sebesar ini. Nilai 0,50 dipakai saat validasi.")
+        ambang_yakin = st.slider(
+            "Ambang keyakinan (di bawahnya: Ragu)", 0.50, 0.99, float(BATAS_KEYAKINAN_RENDAH), 0.01,
+            help="Biji dengan keyakinan di bawah ambang ini tidak diputuskan otomatis dan perlu diperiksa manual. "
+                 "Pada validasi silang, ambang 0,80 menahan sekitar 9% biji dan menurunkan cacat yang lolos dari 7,8% menjadi 4,5%.")
+        if st.button("Atur ulang hitungan sesi"):
+            terakhir = st.session_state["analisis_terakhir"]
+            st.session_state["riwayat"] = {}
+            if terakhir is not None:                 # foto yang sedang tampil tidak dihitung ulang
+                st.session_state["id_diabaikan"].add(terakhir[0])
 
-    if berkas is None:
-        st.session_state["id_berkas_terakhir"] = None
+    def segarkan_statistik() -> None:
+        _render_statistik_sesi(slot_statistik, _hitung_statistik_sesi(konfig, ambang_good, ambang_yakin))
+
+    tab_unggah, tab_kamera = st.tabs(["Unggah foto", "Kamera"])
+    with tab_unggah:
+        berkas = st.file_uploader(
+            "Unggah atau ambil foto biji kopi",
+            type=["jpg", "jpeg", "png", "webp", "heic"],
+            help="Format JPG, JPEG, PNG, WEBP, atau HEIC. Di ponsel, pilih kamera bawaan agar resolusi penuh. Foto tidak disimpan.",
+        )
+    with tab_kamera:
+        foto_kamera = st.camera_input(
+            "Potret langsung", help="Resolusi kamera peramban biasanya lebih rendah. Untuk hasil terbaik, unggah foto dari kamera bawaan.")
+    sumber = berkas or foto_kamera
+
+    if sumber is None:
+        segarkan_statistik()
         st.markdown(
             """
             <div class="kosong-box">
                 <strong>Belum ada foto diuji</strong>
-                <p>Pilih satu foto biji kopi dengan latar polos dan cahaya merata.</p>
+                <p>Sebar beberapa biji kopi (sekitar 4 sampai 13) di atas kertas polos terang. Beri jarak antarbiji,
+                jauhkan dari tepi foto, lalu potret tegak lurus dari atas dengan cahaya merata.</p>
             </div>
             """,
             unsafe_allow_html=True,
@@ -995,84 +1182,33 @@ def main() -> None:
         return
 
     try:
-        with st.spinner("Memproses foto dan menjalankan prediksi..."):
-            data_bytes = berkas.getvalue()
-            if not data_bytes:
-                raise ValueError("File yang diunggah kosong.")
-            im_asli, arr_model, crop_gagal = praproses_gambar(data_bytes, berkas.name, konfig)
-            hasil = prediksi_gambar(model, arr_model, konfig)
-            id_berkas = getattr(berkas, "file_id", None) or (
-                f"{berkas.name}:{len(data_bytes)}:{hashlib.blake2b(data_bytes, digest_size=8).hexdigest()}"
-            )
-            _catat_hasil_sesi(id_berkas, hasil)
-            _render_statistik_sesi(slot_statistik, st.session_state["statistik_sesi"])
+        data_bytes = sumber.getvalue()
+        if not data_bytes:
+            raise ValueError("File yang diunggah kosong.")
+        id_berkas = getattr(sumber, "file_id", None) or (
+            f"{sumber.name}:{len(data_bytes)}:{hashlib.blake2b(data_bytes, digest_size=8).hexdigest()}"
+        )
+        terakhir = st.session_state["analisis_terakhir"]
+        if terakhir is not None and terakhir[0] == id_berkas:
+            hasil_analisis = terakhir[1]
+        else:
+            with st.spinner("Mendeteksi biji dan menjalankan prediksi..."):
+                hasil_analisis = analisis_foto(data_bytes, getattr(sumber, "name", "kamera.jpg"), model, konfig)
+            st.session_state["analisis_terakhir"] = (id_berkas, hasil_analisis)
+        if id_berkas not in st.session_state["id_diabaikan"]:
+            st.session_state["riwayat"][id_berkas] = hasil_analisis["probs"]
     except (ValueError, RuntimeError) as err:
+        segarkan_statistik()
         st.error(str(err))
         return
     except Exception as err:
+        segarkan_statistik()
         st.error(f"Terjadi kesalahan saat memproses foto: {err}")
         return
 
-
-    ambang = BATAS_KEYAKINAN_RENDAH
-    crop_berhasil = not (konfig["crop_objek"] and crop_gagal)
-
-    diterima = (
-        hasil["prob_kategori"] >= ambang
-        and crop_berhasil
-    )
-
-    if diterima:
-        kelas_kartu = "hasil-good" if hasil["adalah_good"] else "hasil-defect"
-        label_status = "✓ MUTU BAIK" if hasil["adalah_good"] else "! CACAT MUTU"
-        judul = f"{hasil['kategori']} {hasil['prob_kategori'] * 100:.1f}%"
-        rincian = hasil["ringkasan_teks"]
-
-    else:
-        kelas_kartu = "hasil-defect"
-        label_status = "PERLU PEMERIKSAAN ULANG"
-
-        if crop_gagal:
-            judul = "Objek tidak terdeteksi"
-            rincian = "Silakan unggah ulang foto dengan biji kopi terlihat jelas."
-        else:
-            judul = "Keyakinan prediksi rendah"
-            rincian = (
-                f"Prediksi sementara: {hasil['kategori']} "
-                f"({hasil['prob_kategori'] * 100:.1f}%). "
-                "Silakan foto ulang atau periksa secara manual."
-            )
-
-    st.markdown(
-        f"""
-        <section class="hasil-kartu {kelas_kartu}" role="status">
-            <div class="hasil-label-status">{label_status}</div>
-            <div class="hasil-judul">{html.escape(judul)}</div>
-            <p class="hasil-rincian">{html.escape(rincian)}</p>
-        </section>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    if not diterima:
-        st.warning(
-            "Hasil belum diterima sebagai klasifikasi final. "
-            "Lakukan pemeriksaan ulang."
-        )
-
-
-    tinggi, lebar = konfig["img_size"]
-    kol_asli, kol_model = st.columns(2)
-    with kol_asli:
-        st.image(im_asli, caption="Foto asli", width="stretch")
-    with kol_model:
-        st.image(
-            arr_model,
-            caption=f"Masukan model ({tinggi}x{lebar})",
-            width="stretch",
-        )
-
-    _tampilkan_rincian_probabilitas(hasil["daftar_kelas"])
+    segarkan_statistik()
+    keputusan = putuskan(hasil_analisis["probs"], konfig["class_names"], ambang_good, ambang_yakin)
+    _tampilkan_hasil_foto(hasil_analisis, keputusan)
 
 
 if __name__ == "__main__":

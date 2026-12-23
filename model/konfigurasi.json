@@ -10,6 +10,47 @@
   "batch_size": 32,
   "seed": 42,
   "augmentasi": true,
+  "augmentasi_kualitas": {
+    "aktif": false,
+    "peluang": 0.5,
+    "skala": [
+      0.35,
+      1.0
+    ]
+  },
+  "ambang_good": 0.5,
+  "sertakan_heic": true,
+  "foto_dibuang": [
+    "20261202_144914.jpg",
+    "20261207_132609.jpg",
+    "20261207_132943.jpg"
+  ],
+  "perbandingan_augmentasi": {
+    "polos": {
+      "Akurasi 3 kelas (rata-rata antar lipatan)": 0.7176,
+      "Simpangan baku antar lipatan": 0.1374,
+      "F1 macro (gabungan)": 0.7266,
+      "Akurasi Good/Defect": 0.9039,
+      "Cacat lolos sebagai Good (%)": 9.0,
+      "Good ditandai cacat (%)": 11.1
+    },
+    "augmentasi": {
+      "Akurasi 3 kelas (rata-rata antar lipatan)": 0.7381,
+      "Simpangan baku antar lipatan": 0.1325,
+      "F1 macro (gabungan)": 0.7491,
+      "Akurasi Good/Defect": 0.9164,
+      "Cacat lolos sebagai Good (%)": 7.8,
+      "Good ditandai cacat (%)": 9.8
+    },
+    "augmentasi_kualitas": {
+      "Akurasi 3 kelas (rata-rata antar lipatan)": 0.7306,
+      "Simpangan baku antar lipatan": 0.1402,
+      "F1 macro (gabungan)": 0.7415,
+      "Akurasi Good/Defect": 0.9155,
+      "Cacat lolos sebagai Good (%)": 7.9,
+      "Good ditandai cacat (%)": 9.8
+    }
+  },
   "augmentasi_parameter": {
     "kecerahan": 0.15,
     "kontras": [
@@ -32,19 +73,19 @@
   "lapisan_dibuka": 30,
   "dropout": 0.3,
   "jumlah_citra": {
-    "latih": 1084,
-    "validasi": 68,
+    "latih": 1010,
+    "validasi": 114,
     "uji": 0
   },
-  "jumlah_kelompok": 42,
+  "jumlah_kelompok": 41,
   "validasi_silang": {
     "lipatan": 5,
     "tag": "augmentasi",
-    "akurasi_rata": 0.7063645821858615,
-    "akurasi_sd": 0.19832917792338048,
-    "f1_macro_rata": 0.6302244628713375,
-    "akurasi_good_defect": 0.8880208333333334,
-    "cacat_lolos_persen": 10.3
+    "akurasi_rata": 0.7380935680407609,
+    "akurasi_sd": 0.1325394926852599,
+    "f1_macro_rata": 0.7398459278929692,
+    "akurasi_good_defect": 0.9163701067615658,
+    "cacat_lolos_persen": 7.8
   },
-  "akurasi_uji": 0.7063645821858615
+  "akurasi_uji": 0.7380935680407609
 }
